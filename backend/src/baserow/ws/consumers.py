@@ -6,11 +6,23 @@ from django.db.models import Max
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from loguru import logger
 
 from baserow.config.settings.utils import try_int
 from baserow.ws.models import RealtimeEvent
+from baserow.ws.presence import PresenceHandler
+from baserow.ws.presence_focus_types import (
+    InvalidPresenceFocus,
+    presence_focus_type_registry,
+)
 from baserow.ws.realtime_events import RealtimeEventHandler
 from baserow.ws.registries import PageType, page_registry
+from baserow.ws.types import (
+    PageSubscribeContent,
+    PageUnsubscribeContent,
+    PresenceFocusContent,
+    RealtimeSubscribeContent,
+)
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AbstractUser
@@ -140,6 +152,8 @@ class SubscribedPages:
 
 
 class CoreConsumer(AsyncJsonWebsocketConsumer):
+    presence: Optional[PresenceHandler] = None
+
     async def connect(self):
         await self.accept()
 
@@ -157,6 +171,12 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
             return
 
         self.scope["pages"] = SubscribedPages()
+        self.presence = PresenceHandler(
+            channel_layer=self.channel_layer,
+            channel_name=self.channel_name,
+            web_socket_id=web_socket_id,
+            user_id=user.id,
+        )
         await self.channel_layer.group_add("users", self.channel_name)
 
     async def disconnect(self, message):
@@ -171,6 +191,10 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
 
         if msg_type == "realtime_subscribe":
             await self._realtime_subscribe(content)
+            return
+
+        if msg_type == "presence.focus":
+            await self._handle_presence_focus(content)
             return
 
         if "page" in content:
@@ -215,7 +239,7 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
             web_socket_id=web_socket_id,
         )
 
-    async def _add_page_scope(self, content: dict):
+    async def _add_page_scope(self, content: PageSubscribeContent):
         """
         Subscribes the connection to a page abstraction. Based on the provided page
         type we can figure out to which page the connection wants to subscribe to. This
@@ -252,13 +276,27 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
             await self.channel_layer.group_add(permission_group_name, self.channel_name)
 
         page_scope = PageScope(page_type=page_type.type, page_parameters=parameters)
+        already_subscribed = page_scope in self.scope["pages"].pages
         self.scope["pages"].add(page_scope)
 
-        await self.send_json(
-            {"type": "page_add", "page": page_type.type, "parameters": parameters}
-        )
+        response = {
+            "type": "page_add",
+            "page": page_type.type,
+            "parameters": parameters,
+        }
+        if page_type.presence_enabled:
+            previous_web_socket_id = self.scope.get("previous_web_socket_id")
+            response["presence_snapshot"] = await self.presence.add_presence(
+                group_name, previous_web_socket_id=previous_web_socket_id
+            )
+            if not already_subscribed:
+                await self.presence.broadcast_join(group_name)
 
-    async def _remove_page_scope(self, content: dict, send_confirmation=True):
+        await self.send_json(response)
+
+    async def _remove_page_scope(
+        self, content: PageUnsubscribeContent, send_confirmation=True
+    ):
         """
         Unsubscribes the connection from a page. Based on the provided page
         type and its params we can figure out to which page the connection wants
@@ -275,8 +313,8 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
         if not context:
             return
 
-        user, page_type, parameters = attrgetter(
-            "user", "resolved_page_type", "page_scope.page_parameters"
+        page_type, parameters = attrgetter(
+            "resolved_page_type", "page_scope.page_parameters"
         )(context)
 
         group_name = page_type.get_group_name(**parameters)
@@ -285,6 +323,10 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
         page_scope = PageScope(page_type=page_type.type, page_parameters=parameters)
 
         self.scope["pages"].remove(page_scope)
+
+        if page_type.presence_enabled:
+            await self.presence.remove_presence(group_name)
+            await self.presence.broadcast_leave(group_name)
 
         permission_group_name = page_type.get_permission_channel_group_name(
             **parameters
@@ -401,7 +443,7 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
                 if isinstance(user_payload, dict):
                     user_payload["realtime_update_id"] = event_id
 
-    async def _realtime_subscribe(self, content: dict):
+    async def _realtime_subscribe(self, content: RealtimeSubscribeContent):
         """
         On every websocket open the frontend sends this message with the active
         workspace. It either baselines the client (``last_seen_id`` is null) or
@@ -421,6 +463,12 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
         if last_seen_id is not None and last_seen_id <= 0:
             last_seen_id = None
         web_socket_id = self.scope.get("web_socket_id")
+        previous_web_socket_id = content.get("previous_web_socket_id")
+        if previous_web_socket_id is not None and not isinstance(
+            previous_web_socket_id, str
+        ):
+            previous_web_socket_id = None
+        self.scope["previous_web_socket_id"] = previous_web_socket_id
 
         pages = self.scope.get("pages", SubscribedPages())
         channel_group_names = RealtimeEventHandler.get_channel_group_names(pages)
@@ -452,6 +500,49 @@ class CoreConsumer(AsyncJsonWebsocketConsumer):
         )(user.id, channel_group_names, last_seen_id, web_socket_id)
 
         await send_result(stale, current_latest_id)
+
+    async def _handle_presence_focus(self, content: PresenceFocusContent):
+        """Validate inbound focus, store it, and broadcast to other subscribers.
+        Invalid or unauthorized messages are silently dropped."""
+
+        context = await self._get_page_context(content, "page")
+        if not context:
+            return
+
+        page_type, parameters = attrgetter(
+            "resolved_page_type", "page_scope.page_parameters"
+        )(context)
+
+        if not page_type.presence_enabled:
+            logger.debug("focus drop: page not presence_enabled")
+            return
+
+        page_scope = PageScope(page_type=page_type.type, page_parameters=parameters)
+        if page_scope not in self.scope["pages"].pages:
+            logger.debug("focus drop: sender not subscribed")
+            return
+
+        focus = content.get("focus")
+        validated_focus = None
+        if focus is not None:
+            if not isinstance(focus, dict):
+                logger.debug("focus drop: focus must be an object")
+                return
+            focus_type_name = focus.get("type")
+            try:
+                focus_type = presence_focus_type_registry.get(focus_type_name)
+            except presence_focus_type_registry.does_not_exist_exception_class:
+                logger.debug("focus drop: unknown focus.type={}", focus_type_name)
+                return
+            try:
+                validated_focus = focus_type.validate(focus)
+            except InvalidPresenceFocus as exc:
+                logger.debug("focus drop: invalid ({})", exc)
+                return
+
+        group_name = page_type.get_group_name(**parameters)
+        await self.presence.update_focus(group_name, validated_focus)
+        await self.presence.broadcast_focus(group_name, validated_focus)
 
     # Event handlers
 
